@@ -88,6 +88,13 @@ func New(spec Spec) *batchv1.Job {
 	if spec.LimitDownloadKiBps > 0 {
 		args = append(args, "--limit-download", strconv.Itoa(int(spec.LimitDownloadKiBps)))
 	}
+	var containerSecurity *corev1.SecurityContext
+	if spec.SecurityContext != nil && ptr.Deref(spec.SecurityContext.RunAsNonRoot, false) {
+		containerSecurity = &corev1.SecurityContext{
+			AllowPrivilegeEscalation: ptr.To(false),
+			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		}
+	}
 	return &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{Namespace: spec.Namespace, Name: spec.Name, Labels: labels, OwnerReferences: spec.OwnerReferences},
 		Spec: batchv1.JobSpec{
@@ -98,10 +105,11 @@ func New(spec Spec) *batchv1.Job {
 					RestartPolicy:   corev1.RestartPolicyNever,
 					SecurityContext: spec.SecurityContext,
 					Containers: []corev1.Container{{
-						Name:    "restic",
-						Image:   spec.Image,
-						Command: []string{"restic"},
-						Args:    args,
+						Name:            "restic",
+						Image:           spec.Image,
+						Command:         []string{"restic"},
+						Args:            args,
+						SecurityContext: containerSecurity,
 						EnvFrom: []corev1.EnvFromSource{{
 							SecretRef: &corev1.SecretEnvSource{LocalObjectReference: corev1.LocalObjectReference{Name: spec.RepositorySecret}},
 						}},

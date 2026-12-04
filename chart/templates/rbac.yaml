@@ -69,7 +69,7 @@ rules:
   # manual tag.
   - apiGroups: ["volsync.backube"]
     resources: ["replicationsources"]
-    verbs: ["get", "list", "watch", "create", "update", "patch"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # The scheduler reads each namespace's backup.wlz.li/schedule annotation.
   - apiGroups: [""]
     resources: ["namespaces"]

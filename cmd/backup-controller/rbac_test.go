@@ -45,7 +45,7 @@ var grants = []grant{
 	{"backup.wlz.li", "volumerestores/status", []string{"patch", "update"}, "the conditions and the repository reported on a VolumeRestore"},
 	{"batch", "jobs", []string{"get", "create", "delete"}, "the restic Job that restores a snapshot into a claim"},
 
-	{"volsync.backube", "replicationsources", []string{"get", "list", "watch", "create", "update", "patch"}, "each enabled claim's source, which the controller writes and triggers"},
+	{"volsync.backube", "replicationsources", []string{"get", "list", "watch", "create", "update", "patch", "delete"}, "each enabled claim's source, which the controller writes, triggers and cleans up when stuck"},
 	{"backup.wlz.li", "backupruns", []string{"get", "list", "watch", "create", "update", "delete"}, "the runs, the finalizer each carries, and the scheduled runs"},
 	{"backup.wlz.li", "restoreruns", []string{"get", "list", "watch", "update", "delete"}, "the runs, the finalizer each carries, and the webhook's lookup of a waiting run"},
 	{"backup.wlz.li", "backupruns/status", []string{"patch", "update"}, "a BackupRun's phase and conditions"},

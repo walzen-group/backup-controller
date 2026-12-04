@@ -3,6 +3,9 @@ package restorejob
 import (
 	"slices"
 	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
 )
 
 // TestNewLogsProgress checks that the restore Job tells restic to print a
@@ -55,5 +58,29 @@ func TestNewLimitsTheDownloadRate(t *testing.T) {
 	args = New(spec).Spec.Template.Spec.Containers[0].Args
 	if slices.Contains(args, "--limit-download") {
 		t.Errorf("arguments = %q for a limit of 0; want no --limit-download", args)
+	}
+}
+
+// TestNewHardensNonRootContainer checks that the restore container sets
+// allowPrivilegeEscalation=false and drops ALL capabilities when the pod runs
+// as non-root, so restores pass PodSecurity restricted while privileged
+// restores keep the default container security context.
+func TestNewHardensNonRootContainer(t *testing.T) {
+	base := Spec{Namespace: "app", Name: "restore-data", Image: "restic", Claim: "data", RepositorySecret: "data-restic", SnapshotID: "abc"}
+	if got := New(base).Spec.Template.Spec.Containers[0].SecurityContext; got != nil {
+		t.Errorf("default container SecurityContext = %+v; want nil", got)
+	}
+
+	nonRoot := base
+	nonRoot.SecurityContext = &corev1.PodSecurityContext{RunAsNonRoot: ptr.To(true)}
+	got := New(nonRoot).Spec.Template.Spec.Containers[0].SecurityContext
+	if got == nil {
+		t.Fatal("non-root container SecurityContext is nil")
+	}
+	if ptr.Deref(got.AllowPrivilegeEscalation, true) {
+		t.Errorf("AllowPrivilegeEscalation = %v; want false", got.AllowPrivilegeEscalation)
+	}
+	if got.Capabilities == nil || !slices.Equal(got.Capabilities.Drop, []corev1.Capability{"ALL"}) {
+		t.Errorf("Capabilities.Drop = %+v; want [ALL]", got.Capabilities)
 	}
 }

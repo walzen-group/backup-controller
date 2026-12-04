@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
@@ -26,10 +27,95 @@ import (
 // first run would wait for a backup that is never taken.
 var errSourceBusy = errors.New("the ReplicationSource is still completing another run's backup")
 
-// moverCPU is the CPU request on each backup mover. It sets the mover's share
-// of CPU on a busy worker, and it is the amount the scheduler must find free
-// on the worker that holds the volume.
-var moverCPU = resource.MustParse("500m")
+// moverMemory is the memory request on each backup mover. Requesting memory
+// without CPU keeps the mover in the Burstable QoS class while letting it
+// schedule on a worker whose CPU is fully requested.
+var moverMemory = resource.MustParse("128Mi")
+
+const (
+	podSecurityEnforceLabel      = "pod-security.kubernetes.io/enforce"
+	volsyncPrivilegedMoversAnnot = "volsync.backube/privileged-movers"
+)
+
+// checkMoverPodSecurity reports why VolSync's backup mover pod would be
+// rejected by PodSecurity Admission in claim.Namespace, or an empty string
+// when the namespace allows it.
+//
+// Parameters:
+//   - ctx bounds the Kubernetes API reads.
+//   - reader reads the Namespace and the claim's VolumeRestore.
+//   - claim is the PersistentVolumeClaim to be backed up.
+//
+// When the namespace enforces PodSecurity restricted, VolSync's default
+// privileged mover (UID 0 with CHOWN, DAC_OVERRIDE, FOWNER) is rejected by
+// admission and retries until the BackupRun times out. Checking here lets the
+// run fail immediately before pausing workloads or creating a stuck Job.
+func checkMoverPodSecurity(ctx context.Context, reader client.Reader, claim *corev1.PersistentVolumeClaim) (string, error) {
+	ns := &corev1.Namespace{}
+	if err := reader.Get(ctx, types.NamespacedName{Name: claim.Namespace}, ns); err != nil {
+		return "", fmt.Errorf("get namespace %s: %w", claim.Namespace, err)
+	}
+	if ns.Labels[podSecurityEnforceLabel] != "restricted" {
+		return "", nil
+	}
+	if ns.Annotations[volsyncPrivilegedMoversAnnot] == "true" {
+		return "namespace enforces PodSecurity restricted while volsync.backube/privileged-movers is true; set pod-security.kubernetes.io/enforce=baseline or set volsync.backube/privileged-movers=false with moverSecurityContext", nil
+	}
+	vr, err := volumeRestoreFor(ctx, reader, claim)
+	if err != nil {
+		var missing *missingVolumeRestoreError
+		if errors.As(err, &missing) {
+			return "", nil
+		}
+		return "", err
+	}
+	if vr.Spec.MoverSecurityContext == nil || !ptr.Deref(vr.Spec.MoverSecurityContext.RunAsNonRoot, false) {
+		return fmt.Sprintf("namespace enforces PodSecurity restricted, which requires VolumeRestore %s to set moverSecurityContext.runAsNonRoot=true", vr.Name), nil
+	}
+	return "", nil
+}
+
+// moverPodRunning reports whether VolSync's backup mover Job for sourceName
+// currently has a pod in Running phase in namespace.
+func moverPodRunning(ctx context.Context, reader client.Reader, namespace, sourceName string) (bool, error) {
+	pods := &corev1.PodList{}
+	if err := reader.List(ctx, pods,
+		client.InNamespace(namespace),
+		client.MatchingLabels{"job-name": "volsync-src-" + sourceName},
+	); err != nil {
+		return false, fmt.Errorf("list mover pods for %s/%s: %w", namespace, sourceName, err)
+	}
+	for i := range pods.Items {
+		if pods.Items[i].Status.Phase == corev1.PodRunning {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// cleanupStuckSource deletes a backup-controller-managed ReplicationSource
+// that is still busy with an uncompleted manual trigger, provided no mover
+// pod is currently Running. It returns true when the source was deleted (or
+// is already terminating), and false when it was left alone.
+func cleanupStuckSource(ctx context.Context, c client.Client, reader client.Reader, source *volsyncv1alpha1.ReplicationSource) (bool, error) {
+	if source == nil || source.Labels[backupv1alpha1.LabelManagedBy] != backupv1alpha1.ManagedByValue || !busy(source) {
+		return false, nil
+	}
+	if !source.DeletionTimestamp.IsZero() {
+		return true, nil
+	}
+	running, err := moverPodRunning(ctx, reader, source.Namespace, source.Name)
+	if err != nil {
+		return false, err
+	}
+	if running {
+		return false, nil
+	}
+	if err := c.Delete(ctx, source); err != nil && !apierrors.IsNotFound(err) {
+		return false, fmt.Errorf("delete stuck ReplicationSource %s/%s: %w", source.Namespace, source.Name, err)
+	}
+	return true, nil
+}
 
 // enabledClaims lists the claims in a namespace that carry the annotation
 // backup.wlz.li/enabled: "true", sorted by name. A claim that is being deleted
@@ -281,7 +367,7 @@ func ensureSource(ctx context.Context, c client.Client, reader client.Reader, cl
 					MoverSecurityContext: vr.Spec.MoverSecurityContext,
 					MoverAffinity:        affinity,
 					MoverResources: &corev1.ResourceRequirements{
-						Requests: corev1.ResourceList{corev1.ResourceCPU: moverCPU},
+						Requests: corev1.ResourceList{corev1.ResourceMemory: moverMemory},
 					},
 				},
 			},

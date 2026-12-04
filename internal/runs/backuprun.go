@@ -315,6 +315,10 @@ func (r *BackupRunReconciler) work(ctx context.Context, run *backupv1alpha1.Back
 		return after(pollInterval, r.waitFor(ctx, run, backupv1alpha1.ReasonBusy, busy))
 	}
 
+	if res, done, err := r.clearStuckSources(ctx, run); done || err != nil {
+		return res, err
+	}
+
 	if run.Spec.All && run.Status.PausedAt == nil {
 		return r.pause(ctx, run)
 	}
@@ -438,29 +442,69 @@ func (r *BackupRunReconciler) repositoryName(ctx context.Context, namespace, cla
 	return vr.Spec.Repository, nil
 }
 
+// clearStuckSources checks every Pending volume item for a ReplicationSource
+// left busy by an earlier run. When the source is managed by backup-controller
+// and has no Running mover pod, it deletes the source and requeues briefly so
+// VolSync's finalizer can remove it before ensureSource writes a fresh one.
+// When a mover pod is actively Running (or the source is unmanaged), it aborts
+// the run immediately with ReasonSourceBusy so it does not hold the queue.
+func (r *BackupRunReconciler) clearStuckSources(ctx context.Context, run *backupv1alpha1.BackupRun) (ctrl.Result, bool, error) {
+	for _, item := range run.Status.Items {
+		if item.Kind != "ReplicationSource" || item.Phase != backupv1alpha1.ItemPending {
+			continue
+		}
+		source := &volsyncv1alpha1.ReplicationSource{}
+		err := r.Reader.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: item.Name}, source)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return ctrl.Result{}, true, fmt.Errorf("get ReplicationSource %s/%s: %w", run.Namespace, item.Name, err)
+		}
+		if !busy(source) || manualTag(source) == TriggerFor(run.UID) {
+			continue
+		}
+		deleted, err := cleanupStuckSource(ctx, r.Client, r.Reader, source)
+		if err != nil {
+			return ctrl.Result{}, true, err
+		}
+		if deleted {
+			res, err := after(2*time.Second, r.waitFor(ctx, run, backupv1alpha1.ReasonSourceBusy,
+				fmt.Sprintf("clearing stuck ReplicationSource %s before starting", source.Name)))
+			return res, true, err
+		}
+		return ctrl.Result{}, true, r.abort(ctx, run, backupv1alpha1.ReasonSourceBusy, busySourceMessage(source))
+	}
+	return ctrl.Result{}, false, nil
+}
+
 // pause pauses the workloads in the run's namespace that are marked
 // backup.wlz.li/pause-during-backup: "true".
 //
-// It first checks that no ReplicationSource of the run is still busy with an
-// earlier backup, which would keep the paused app down for as long as that
-// backup takes; the run then waits with reason SourceBusy and the app keeps
-// running. It then works out the pause (see pausePlan), records it in
-// status.paused, status.suspendedKustomizations and status.pausedAt, writes
-// the status, and only then suspends the Kustomizations and scales the
-// workloads to zero (see applyPause). A crash between the write and the
-// patches leaves a record that the next pass applies. When no workload is
-// marked, pause sets status.resumedAt to the same moment, because there is
-// nothing to resume. A patch that fails ends the run Failed, and finish
-// resumes what was paused.
+// It first checks that no volume item would be rejected by PodSecurity
+// restricted with a privileged mover, which ends the run immediately without
+// pausing the app or holding the Kueue slot until the timeout. It then works
+// out the pause (see pausePlan), records it in status.paused,
+// status.suspendedKustomizations and status.pausedAt, writes the status, and
+// only then suspends the Kustomizations and scales the workloads to zero (see
+// applyPause). A crash between the write and the patches leaves a record that
+// the next pass applies. When no workload is marked, pause sets
+// status.resumedAt to the same moment, because there is nothing to resume. A
+// patch that fails ends the run Failed, and finish resumes what was paused.
 func (r *BackupRunReconciler) pause(ctx context.Context, run *backupv1alpha1.BackupRun) (ctrl.Result, error) {
 	for _, item := range run.Status.Items {
 		if item.Kind != "ReplicationSource" {
 			continue
 		}
-		source := &volsyncv1alpha1.ReplicationSource{}
-		err := r.Reader.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: item.Name}, source)
-		if err == nil && busy(source) && manualTag(source) != TriggerFor(run.UID) {
-			return after(pollInterval, r.waitFor(ctx, run, backupv1alpha1.ReasonSourceBusy, busySourceMessage(source)))
+		claim := &corev1.PersistentVolumeClaim{}
+		if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: item.Name}, claim); err == nil {
+			msg, err := checkMoverPodSecurity(ctx, r.Reader, claim)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if msg != "" {
+				return ctrl.Result{}, r.abort(ctx, run, backupv1alpha1.ReasonFailed, msg)
+			}
 		}
 	}
 
@@ -554,6 +598,13 @@ func (r *BackupRunReconciler) startItem(ctx context.Context, run *backupv1alpha1
 		claim := &corev1.PersistentVolumeClaim{}
 		if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: item.Name}, claim); err != nil {
 			item.Phase, item.Message = backupv1alpha1.ItemFailed, fmt.Sprintf("get claim %s: %v", item.Name, err)
+			return
+		}
+		if msg, err := checkMoverPodSecurity(ctx, r.Reader, claim); err != nil {
+			item.Phase, item.Message = backupv1alpha1.ItemFailed, err.Error()
+			return
+		} else if msg != "" {
+			item.Phase, item.Message = backupv1alpha1.ItemFailed, msg
 			return
 		}
 		tag := TriggerFor(run.UID)
@@ -879,6 +930,11 @@ func (r *BackupRunReconciler) abort(ctx context.Context, run *backupv1alpha1.Bac
 // condition and status.completedAt, and removes the finalizer. It returns the
 // first error; the next pass then tries the rest again.
 func (r *BackupRunReconciler) finish(ctx context.Context, run *backupv1alpha1.BackupRun, reason, message string) error {
+	if reason != backupv1alpha1.ReasonSucceeded {
+		if err := r.cleanupFailedSources(ctx, run); err != nil {
+			return err
+		}
+	}
 	if err := r.release(ctx, run); err != nil {
 		return err
 	}
@@ -894,6 +950,34 @@ func (r *BackupRunReconciler) finish(ctx context.Context, run *backupv1alpha1.Ba
 		return err
 	}
 	return dropFinalizer(ctx, r.Client, run)
+}
+
+// cleanupFailedSources deletes any backup-controller-managed ReplicationSource
+// left busy with this run's trigger when that volume item failed or timed out,
+// provided no mover pod is currently Running. That lets VolSync clean up the
+// stuck Job and cache/clone PVCs so the next run recreates the source fresh
+// from the current VolumeRestore.
+func (r *BackupRunReconciler) cleanupFailedSources(ctx context.Context, run *backupv1alpha1.BackupRun) error {
+	for _, item := range run.Status.Items {
+		if item.Kind != "ReplicationSource" || item.Phase != backupv1alpha1.ItemFailed || item.Trigger == "" {
+			continue
+		}
+		source := &volsyncv1alpha1.ReplicationSource{}
+		err := r.Reader.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: item.Name}, source)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("get ReplicationSource %s/%s: %w", run.Namespace, item.Name, err)
+		}
+		if manualTag(source) != item.Trigger {
+			continue
+		}
+		if _, err := cleanupStuckSource(ctx, r.Client, r.Reader, source); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // release puts back what the run changed in the cluster. When the run paused
