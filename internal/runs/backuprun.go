@@ -931,7 +931,7 @@ func (r *BackupRunReconciler) abort(ctx context.Context, run *backupv1alpha1.Bac
 // first error; the next pass then tries the rest again.
 func (r *BackupRunReconciler) finish(ctx context.Context, run *backupv1alpha1.BackupRun, reason, message string) error {
 	if reason != backupv1alpha1.ReasonSucceeded {
-		if err := r.cleanupFailedSources(ctx, run); err != nil {
+		if err := r.cleanupUnfinishedSources(ctx, run); err != nil {
 			return err
 		}
 	}
@@ -952,14 +952,17 @@ func (r *BackupRunReconciler) finish(ctx context.Context, run *backupv1alpha1.Ba
 	return dropFinalizer(ctx, r.Client, run)
 }
 
-// cleanupFailedSources deletes any backup-controller-managed ReplicationSource
-// left busy with this run's trigger when that volume item failed or timed out,
-// provided no mover pod is currently Running. That lets VolSync clean up the
-// stuck Job and cache/clone PVCs so the next run recreates the source fresh
-// from the current VolumeRestore.
-func (r *BackupRunReconciler) cleanupFailedSources(ctx context.Context, run *backupv1alpha1.BackupRun) error {
+// cleanupUnfinishedSources deletes any backup-controller-managed
+// ReplicationSource left busy with this run's trigger when that volume item
+// failed, timed out, or was cancelled, provided no mover pod is currently
+// Running. That lets VolSync clean up the stuck Job and cache/clone PVCs so
+// the next run recreates the source fresh from the current VolumeRestore.
+func (r *BackupRunReconciler) cleanupUnfinishedSources(ctx context.Context, run *backupv1alpha1.BackupRun) error {
 	for _, item := range run.Status.Items {
-		if item.Kind != "ReplicationSource" || item.Phase != backupv1alpha1.ItemFailed || item.Trigger == "" {
+		if item.Kind != "ReplicationSource" || item.Trigger == "" {
+			continue
+		}
+		if item.Phase != backupv1alpha1.ItemFailed && item.Phase != backupv1alpha1.ItemRunning {
 			continue
 		}
 		source := &volsyncv1alpha1.ReplicationSource{}
@@ -1007,6 +1010,11 @@ func (r *BackupRunReconciler) release(ctx context.Context, run *backupv1alpha1.B
 func (r *BackupRunReconciler) finalize(ctx context.Context, run *backupv1alpha1.BackupRun) error {
 	if !controllerutil.ContainsFinalizer(run, Finalizer) {
 		return nil
+	}
+	if !run.Status.Phase.Finished() {
+		if err := r.cleanupUnfinishedSources(ctx, run); err != nil {
+			return err
+		}
 	}
 	if err := r.release(ctx, run); err != nil {
 		return err
